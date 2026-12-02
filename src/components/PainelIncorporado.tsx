@@ -20,16 +20,50 @@ import {
  * (POST /entrar/ponte com o token no cabeçalho, nunca na URL). O painel confere o
  * token e abre a própria sessão, então a pessoa não digita e-mail e senha de novo.
  * Se der errado, o iframe abre do mesmo jeito e mostra a tela de entrar do painel.
+ *
+ * O token abre o Hub inteiro, então só vai para um endereço confiável: o definido
+ * em PAINEL_TRAFEGO_ORIGEM (variável do container, via /config.js) ou, sem ela,
+ * um subdomínio nosso em HTTPS. A URL do painel fica no banco e pode ser trocada
+ * pela tela; trocar para outro lugar desliga a ponte em vez de entregar o token.
  */
+const DOMINIOS_NOSSOS = ["conteudomar.tech", "conteudomartech.com.br"];
+
+function origemConfiavel(urlPainel: string): string | null {
+  let alvo: URL;
+  try {
+    alvo = new URL(urlPainel);
+  } catch {
+    return null;
+  }
+  const configurada =
+    (window as { __CENTRAL_CONFIG__?: { painelTrafegoOrigem?: string } }).__CENTRAL_CONFIG__
+      ?.painelTrafegoOrigem ||
+    (import.meta.env.VITE_PAINEL_TRAFEGO_ORIGEM as string | undefined);
+  if (configurada) {
+    try {
+      return new URL(configurada).origin === alvo.origin ? alvo.origin : null;
+    } catch {
+      return null;
+    }
+  }
+  if (alvo.protocol !== "https:") return null;
+  const nosso = DOMINIOS_NOSSOS.some(
+    (d) => alvo.hostname === d || alvo.hostname.endsWith(`.${d}`),
+  );
+  return nosso ? alvo.origin : null;
+}
+
 async function entregarSessaoAoPainel(urlPainel: string): Promise<void> {
   if (!supabase) return;
+  const origem = origemConfiavel(urlPainel);
+  if (!origem) return;
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
   if (!token) return;
   const controle = new AbortController();
   const limite = setTimeout(() => controle.abort(), 8000);
   try {
-    await fetch(`${new URL(urlPainel).origin}/entrar/ponte`, {
+    await fetch(`${origem}/entrar/ponte`, {
       method: "POST",
       credentials: "include",
       headers: { Authorization: `Bearer ${token}` },
