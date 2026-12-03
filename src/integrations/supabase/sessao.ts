@@ -80,8 +80,15 @@ export async function entrar(email: string, senha: string): Promise<string | nul
   return error ? traduzirErro(error.message) : null;
 }
 
+/**
+ * Sai só deste navegador (`scope: "local"`). O padrão do Supabase ("global")
+ * encerra a pessoa em todos os aparelhos e também derruba a conexão do Claude
+ * com o painel de tráfego, que usa uma sessão própria da pessoa. Quem é
+ * desativado ou perde o módulo no Hub continua perdendo o painel e o Claude
+ * pelo próprio Hub (perfil e permissões), não por aqui.
+ */
 export async function sair(): Promise<void> {
-  await exigirSupabase().auth.signOut();
+  await exigirSupabase().auth.signOut({ scope: "local" });
 }
 
 export async function pedirTrocaDeSenha(email: string): Promise<string | null> {
