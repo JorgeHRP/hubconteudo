@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Link2, Settings2, type LucideIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -16,10 +16,17 @@ import {
 } from "@/components/ui/dialog";
 
 /**
- * Painel de tráfego: antes de montar o iframe, entrega a sessão do Hub ao painel
- * (POST /entrar/ponte com o token no cabeçalho, nunca na URL). O painel confere o
- * token e abre a própria sessão, então a pessoa não digita e-mail e senha de novo.
- * Se der errado, o iframe abre do mesmo jeito e mostra a tela de entrar do painel.
+ * Painel de tráfego: login automático com a sessão do Hub.
+ *
+ * O iframe abre direto. Sem sessão própria, o painel mostra a tela de entrar,
+ * que pede o token ao Hub por postMessage; o Hub responde só para a origem
+ * confiável e só ao iframe que ele mesmo montou. O painel chama a própria ponte
+ * de dentro do iframe (mesma origem), então o cookie nasce numa resposta dele.
+ *
+ * Antes (até 03/12/2026) o Hub fazia o POST /entrar/ponte por fora e só então
+ * montava o iframe: dependia de o navegador guardar o cookie de um fetch entre
+ * origens e de a ponte responder em 8 s. Quando falhava, a primeira abertura
+ * caía na tela de entrar e só a segunda abria.
  *
  * O token abre o Hub inteiro, então só vai para um endereço confiável: o definido
  * em PAINEL_TRAFEGO_ORIGEM (variável do container, via /config.js) ou, sem ela,
@@ -53,27 +60,6 @@ function origemConfiavel(urlPainel: string): string | null {
   return nosso ? alvo.origin : null;
 }
 
-async function entregarSessaoAoPainel(urlPainel: string): Promise<void> {
-  if (!supabase) return;
-  const origem = origemConfiavel(urlPainel);
-  if (!origem) return;
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
-  if (!token) return;
-  const controle = new AbortController();
-  const limite = setTimeout(() => controle.abort(), 8000);
-  try {
-    await fetch(`${origem}/entrar/ponte`, {
-      method: "POST",
-      credentials: "include",
-      headers: { Authorization: `Bearer ${token}` },
-      signal: controle.signal,
-    });
-  } finally {
-    clearTimeout(limite);
-  }
-}
-
 /**
  * Casca para os painéis construídos fora da Central Interna.
  * Enquanto a URL não é configurada, mostra o estado vazio com o botão de configurar.
@@ -102,19 +88,27 @@ export function PainelIncorporado({
     queryFn: () => buscarPainel(chave),
   });
 
-  // Só o painel de tráfego tem a ponte de login; os outros montam direto.
-  const usaPonte = chave === "trafego";
-  const [ponteFeita, setPonteFeita] = useState<string | null>(null);
+  // Só o painel de tráfego tem a ponte de login: responde ao pedido de sessão
+  // que a tela de entrar do painel faz por postMessage.
+  const quadro = useRef<HTMLIFrameElement>(null);
+  const origemPonte = chave === "trafego" && painel?.url ? origemConfiavel(painel.url) : null;
   useEffect(() => {
-    if (!usaPonte || !painel?.url) return;
-    let ativo = true;
-    const alvo = painel.url;
-    entregarSessaoAoPainel(alvo)
-      .catch(() => undefined)
-      .finally(() => { if (ativo) setPonteFeita(alvo); });
-    return () => { ativo = false; };
-  }, [usaPonte, painel?.url]);
-  const iframePronto = !usaPonte || ponteFeita === painel?.url;
+    if (!origemPonte || !supabase) return;
+    const cliente = supabase;
+    const aoReceber = async (ev: MessageEvent) => {
+      if (ev.origin !== origemPonte || ev.source !== quadro.current?.contentWindow) return;
+      if ((ev.data as { tipo?: string } | null)?.tipo !== "painel-trafego:pedir-sessao") return;
+      const { data } = await cliente.auth.getSession();
+      const token = data.session?.access_token;
+      if (!token) return;
+      quadro.current?.contentWindow?.postMessage(
+        { tipo: "painel-trafego:sessao", token },
+        origemPonte,
+      );
+    };
+    window.addEventListener("message", aoReceber);
+    return () => window.removeEventListener("message", aoReceber);
+  }, [origemPonte]);
 
   const salvar = useMutation({
     mutationFn: () => salvarUrlPainel(chave, url.trim() || null),
@@ -194,18 +188,13 @@ export function PainelIncorporado({
 
       {painel?.url ? (
         <div className="min-h-[70vh] flex-1 overflow-hidden rounded-lg border bg-card">
-          {iframePronto ? (
-            <iframe
-              src={painel.url}
-              title={titulo}
-              className="h-full min-h-[70vh] w-full"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-            />
-          ) : (
-            <div className="flex h-full min-h-[70vh] items-center justify-center text-sm text-muted-foreground">
-              Abrindo o painel…
-            </div>
-          )}
+          <iframe
+            ref={quadro}
+            src={painel.url}
+            title={titulo}
+            className="h-full min-h-[70vh] w-full"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+          />
         </div>
       ) : (
         <EstadoVazio
